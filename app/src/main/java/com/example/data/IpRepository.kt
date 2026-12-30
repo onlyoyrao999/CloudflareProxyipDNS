@@ -16,6 +16,8 @@ class IpRepository(
 
     suspend fun updateFavorite(ip: String, isFavorite: Boolean) = scannedIpDao.updateFavorite(ip, isFavorite)
 
+    suspend fun updateSpeed(ip: String, speedMbps: Double) = scannedIpDao.updateSpeed(ip, speedMbps)
+
     suspend fun deleteNonFavorites() = scannedIpDao.deleteNonFavorites()
     
     suspend fun clearAll() = scannedIpDao.clearAll()

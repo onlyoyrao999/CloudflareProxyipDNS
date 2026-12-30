@@ -11,6 +11,7 @@ import com.example.data.ScannedIp
 import com.example.scanner.ScannerEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,6 +20,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 
 import androidx.datastore.preferences.core.edit
@@ -40,6 +43,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val TARGET_ALL_VALID_KEY = floatPreferencesKey("target_all_valid_count")
     private val API_URL_KEY = stringPreferencesKey("api_url")
     private val DATACENTER_FILTER_KEY = stringPreferencesKey("datacenter_filter")
+    private val SPEED_THRESHOLD_KEY = floatPreferencesKey("speed_threshold_mbps")
     
     init {
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -60,6 +64,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     targetValidIpCount = prefs[TARGET_VALID_KEY] ?: 10f,
                     targetAllValidIpCount = prefs[TARGET_ALL_VALID_KEY] ?: 100f,
                     workerApiUrl = prefs[API_URL_KEY] ?: "proxyip.xxxxxxx.nyc.mn",
+                    speedThreshold = prefs[SPEED_THRESHOLD_KEY] ?: 10f,
                     dataCenterFilter = savedFilter,
                     activeFilters = if (savedFilter.isBlank()) setOf("ALL") else savedFilter.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
                 )
@@ -124,6 +129,14 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch { getApplication<Application>().dataStore.edit { it[DATACENTER_FILTER_KEY] = uppercaseFilter } }
     }
 
+    fun updateSpeedThreshold(mbps: Float) {
+        _uiState.update { it.copy(speedThreshold = mbps) }
+        viewModelScope.launch { getApplication<Application>().dataStore.edit { it[SPEED_THRESHOLD_KEY] = mbps } }
+    }
+
+    @Volatile
+    private var stopScanRequested = false
+
     fun toggleScanMode() {
         _uiState.update { it.copy(useCloudApi = !it.useCloudApi) }
     }
@@ -137,7 +150,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         // Grab local IPs before clearing the state
         val localIps = _uiState.value.validIps.map { it.ip }.distinct()
         
-        _uiState.update { it.copy(isScanning = true, scannedCount = 0, validIps = emptyList()) }
+        stopScanRequested = false
+        _uiState.update { it.copy(isScanning = true, isSpeedTesting = false, speedTestDone = 0, speedTestTotal = 0, scannedCount = 0, validIps = emptyList()) }
         
         scanJob = viewModelScope.launch(Dispatchers.Default) {
             val ipsToGeneratePerRound = _uiState.value.targetIpCount.toInt()
@@ -158,7 +172,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
             var isFirstRound = true
             
-            while (isActive) {
+            while (isActive && !stopScanRequested) {
                 val totalValid = _uiState.value.validIps.size
                 val currentValidMatches = _uiState.value.validIps.count { specificChips.contains(it.colo.uppercase()) }
                 
@@ -190,7 +204,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 }
                 
                 for (chunk in ipsToTest.chunked(chunkSize)) {
-                    if (!isActive) break
+                    if (!isActive || stopScanRequested) break
                     
                     val totalValidInner = _uiState.value.validIps.size
                     val innerValidMatches = _uiState.value.validIps.count { specificChips.contains(it.colo.uppercase()) }
@@ -228,8 +242,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                                             colo = result.colo,
                                             latency = result.latency
                                         )
-                                        repository.insertIp(scannedIp)
-                                        
                                         _uiState.update { state ->
                                             val currentValid = state.validIps.toMutableList()
                                             val existingIndex = currentValid.indexOfFirst { it.ip == scannedIp.ip }
@@ -252,8 +264,46 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             
-            _uiState.update { it.copy(isScanning = false) }
+            // 扫描结束 -> 测速 -> 达标入库 -> 同步 DNS
+            runSpeedTestPhase()
+            _uiState.update { it.copy(isScanning = false, isSpeedTesting = false) }
             performAutoSync()
+        }
+    }
+
+    private suspend fun runSpeedTestPhase() {
+        val candidates = _uiState.value.validIps
+        if (candidates.isEmpty()) return
+        val threshold = _uiState.value.speedThreshold.toDouble()
+        _uiState.update { it.copy(isSpeedTesting = true, speedTestDone = 0, speedTestTotal = candidates.size) }
+        val favoriteIps = try { repository.favoriteIps.first().map { it.ip }.toSet() } catch (e: Exception) { emptySet() }
+        val semaphore = Semaphore(6)
+        coroutineScope {
+        val jobs = candidates.map { candidate ->
+            launch(Dispatchers.IO) {
+                semaphore.withPermit {
+                    val speed = ScannerEngine.testIpSpeed(candidate.ip)
+                    val tested = candidate.copy(speedMbps = speed)
+                    if (speed >= threshold) {
+                        repository.insertIp(tested.copy(isFavorite = favoriteIps.contains(candidate.ip)))
+                    }
+                    listMutex.withLock {
+                        _uiState.update { state ->
+                            state.copy(
+                                speedTestDone = state.speedTestDone + 1,
+                                validIps = state.validIps.map { if (it.ip == candidate.ip) tested else it }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        jobs.forEach { it.join() }
+        }
+        // 只留达标的，按速度从快到慢排
+        _uiState.update { state ->
+            state.copy(validIps = state.validIps.filter { it.speedMbps >= threshold }
+                .sortedWith(compareByDescending<ScannedIp> { it.speedMbps }.thenBy { it.latency }))
         }
     }
 
@@ -312,9 +362,14 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun stopScan() {
-        scanJob?.cancel()
-        _uiState.update { it.copy(isScanning = false) }
-        performAutoSync()
+        if (_uiState.value.isSpeedTesting) {
+            scanJob?.cancel()
+            _uiState.update { it.copy(isScanning = false, isSpeedTesting = false) }
+            performAutoSync()
+        } else {
+            // 停扫描，已扫到的照常测速入库再同步
+            stopScanRequested = true
+        }
     }
 
     fun toggleFavorite(ip: ScannedIp) {
@@ -431,7 +486,11 @@ data class ScannerUiState(
     val targetIpCount: Float = 2000f,
     val targetValidIpCount: Float = 10f,
     val targetAllValidIpCount: Float = 100f,
-    val dataCenterFilter: String = "ALL"
+    val dataCenterFilter: String = "ALL",
+    val isSpeedTesting: Boolean = false,
+    val speedTestDone: Int = 0,
+    val speedTestTotal: Int = 0,
+    val speedThreshold: Float = 10f
 ) {
     val displayedIps: List<ScannedIp>
         get() = if (activeFilters.contains("ALL")) validIps else validIps.filter { activeFilters.contains(it.colo) }

@@ -14,6 +14,12 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.security.cert.X509Certificate
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 import kotlin.random.Random
 
 object ScannerEngine {
@@ -192,6 +198,77 @@ object ScannerEngine {
         }
         return@withContext null
     }
+
+
+    // 1C. 真走被测 IP 下载测速（同 Senflare IPtest.py 的 test_ip_speed）：
+    // TCP 连 IP:443，TLS SNI/Host 用 speed.cloudflare.com，下载测速文件计时，
+    // 只算下载段，返回 Mbps，失败返回 0.0
+    suspend fun testIpSpeed(ip: String, port: Int = 443, maxBytes: Long = 5L * 1024 * 1024, deadlineMs: Long = 6000): Double =
+        withContext(Dispatchers.IO) {
+            val start = System.currentTimeMillis()
+            var socket: SSLSocket? = null
+            try {
+                val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                })
+                val ctx = SSLContext.getInstance("TLS")
+                ctx.init(null, trustAll, null)
+                val raw = Socket()
+                raw.connect(InetSocketAddress(ip, port), 5000)
+                socket = ctx.socketFactory.createSocket(raw, "speed.cloudflare.com", port, true) as SSLSocket
+                val params = socket.sslParameters
+                params.serverNames = listOf(SNIHostName("speed.cloudflare.com"))
+                socket.sslParameters = params
+                socket.soTimeout = 5000
+                socket.startHandshake()
+
+                val request = "GET /__down?bytes=$maxBytes HTTP/1.1\r\n" +
+                        "Host: speed.cloudflare.com\r\n" +
+                        "User-Agent: Mozilla/5.0\r\n" +
+                        "Connection: close\r\n\r\n"
+                socket.outputStream.write(request.toByteArray())
+                socket.outputStream.flush()
+
+                val input = socket.inputStream
+                val buffer = ByteArray(65536)
+                // 先读完响应头
+                val headBuf = StringBuilder()
+                var got = 0L
+                var headerDone = false
+                while (!headerDone) {
+                    val n = input.read(buffer)
+                    if (n <= 0) return@withContext 0.0
+                    val chunk = String(buffer, 0, n, Charsets.ISO_8859_1)
+                    val idx = chunk.indexOf("\r\n\r\n")
+                    if (idx >= 0) {
+                        headBuf.append(chunk.substring(0, idx))
+                        got += (n - (idx + 4)).toLong()
+                        headerDone = true
+                    } else {
+                        headBuf.append(chunk)
+                        if (headBuf.length > 16384) return@withContext 0.0
+                    }
+                }
+                if (!headBuf.toString().substringBefore("\r\n").contains(" 200")) {
+                    return@withContext 0.0
+                }
+                val t0 = System.currentTimeMillis()
+                while (got < maxBytes && System.currentTimeMillis() - start < deadlineMs) {
+                    val n = input.read(buffer)
+                    if (n <= 0) break
+                    got += n
+                }
+                val elapsedSec = (System.currentTimeMillis() - t0) / 1000.0
+                if (got < 100 * 1024 || elapsedSec <= 0) return@withContext 0.0
+                got * 8.0 / elapsedSec / 1e6
+            } catch (e: Exception) {
+                0.0
+            } finally {
+                try { socket?.close() } catch (e: Exception) {}
+            }
+        }
 
     // 2. 利用 1.1.1.1 的 DoH 解析域名
     suspend fun resolveDomain(domain: String): List<String> = withContext(Dispatchers.IO) {

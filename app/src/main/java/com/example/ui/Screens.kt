@@ -233,7 +233,7 @@ fun ScannerScreen(viewModel: ScannerViewModel) {
                         val targetPerRound = uiState.targetIpCount.toInt().coerceAtLeast(1)
                         val roundNumber = (uiState.scannedCount / targetPerRound) + 1
                         val currentRoundScanned = uiState.scannedCount % targetPerRound
-                        val batchInfo = if (uiState.isScanning || uiState.scannedCount > 0) "第 ${roundNumber} 批: 已扫描 ${currentRoundScanned} / ${targetPerRound} (${uiState.validIps.size} 个有效)" else "就绪"
+                        val batchInfo = if (uiState.isSpeedTesting) "测速中: ${uiState.speedTestDone} / ${uiState.speedTestTotal} (≥${uiState.speedThreshold.toInt()} Mbps 入库)" else if (uiState.isScanning || uiState.scannedCount > 0) "第 ${roundNumber} 批: 已扫描 ${currentRoundScanned} / ${targetPerRound} (${uiState.validIps.size} 个有效)" else "就绪"
                         Text(batchInfo, fontSize = 14.sp, color = TextSecondary)
                     }
                     IconButton(onClick = { showSettings = !showSettings }) {
@@ -249,7 +249,7 @@ fun ScannerScreen(viewModel: ScannerViewModel) {
                 ) {
                     Icon(if (uiState.isScanning) Icons.Default.Stop else Icons.Default.PlayArrow, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(if (uiState.isScanning) "停止扫描" else "开始高速扫描", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text(if (uiState.isSpeedTesting) "停止测速" else if (uiState.isScanning) "停止扫描" else "开始高速扫描", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -272,14 +272,16 @@ fun ScannerScreen(viewModel: ScannerViewModel) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             val targetPerRound = uiState.targetIpCount.toInt().coerceAtLeast(1)
                             val currentRoundScanned = uiState.scannedCount % targetPerRound
-                            val progress = (currentRoundScanned.toFloat() / targetPerRound).coerceIn(0f, 1f)
+                            val progress = if (uiState.isSpeedTesting && uiState.speedTestTotal > 0)
+                                (uiState.speedTestDone.toFloat() / uiState.speedTestTotal).coerceIn(0f, 1f)
+                            else (currentRoundScanned.toFloat() / targetPerRound).coerceIn(0f, 1f)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("进度: ${(progress * 100).toInt()}%", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-                                Text("${currentRoundScanned} / ${targetPerRound} IPs", color = PrimaryOrange, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                                Text(if (uiState.isSpeedTesting) "测速进度: ${(progress * 100).toInt()}%" else "进度: ${(progress * 100).toInt()}%", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                                Text(if (uiState.isSpeedTesting) "${uiState.speedTestDone} / ${uiState.speedTestTotal} IPs" else "${currentRoundScanned} / ${targetPerRound} IPs", color = PrimaryOrange, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                             }
                             Spacer(modifier = Modifier.height(12.dp))
                             LinearProgressIndicator(
@@ -489,13 +491,35 @@ fun StorageScreen(viewModel: ScannerViewModel) {
             }
         }
         Spacer(modifier = Modifier.height(24.dp))
-        
+
+        val storageUiState by viewModel.uiState.collectAsState()
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardBackground),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("入库速度门槛", color = TextPrimary, modifier = Modifier.weight(1f))
+                    Text("≥ ${storageUiState.speedThreshold.toInt()} Mbps", color = PrimaryOrange, fontWeight = FontWeight.Bold)
+                }
+                Slider(
+                    value = storageUiState.speedThreshold,
+                    onValueChange = { viewModel.updateSpeedThreshold(it) },
+                    valueRange = 0f..100f,
+                    colors = SliderDefaults.colors(thumbColor = PrimaryOrange, activeTrackColor = PrimaryOrange)
+                )
+                Text("扫描后测速，速度达到门槛的 IP 才存入本地储存", color = TextSecondary, fontSize = 12.sp)
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Button(
-                onClick = { 
+                onClick = {
                     val ips = displayIps.joinToString("\n") { it.ip }
                     copyToClipboard(context, ips)
                 },
@@ -572,6 +596,17 @@ fun IpCard(ip: ScannedIp, onToggleFavorite: (ScannedIp) -> Unit) {
                     Text(getColoLocation(ip.colo), fontSize = 14.sp, color = TextSecondary)
                 }
                 
+                if (ip.speedMbps > 0) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF1A3320))
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("${"%.1f".format(ip.speedMbps)} Mbps", color = Color(0xFF4ADE80), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))

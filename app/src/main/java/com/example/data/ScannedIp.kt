@@ -8,6 +8,7 @@ data class ScannedIp(
     @PrimaryKey val ip: String,
     val colo: String,
     val latency: Long,
+    val speedMbps: Double = 0.0,
     val isFavorite: Boolean = false,
     val timestamp: Long = System.currentTimeMillis()
 )
